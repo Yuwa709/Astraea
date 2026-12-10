@@ -263,6 +263,9 @@ final class YouTubeMusicAdapter: MediaSource {
             case .failure(let failure):
                 Self.logger.notice(
                     "Scan of \(browser.displayName, privacy: .public) failed (\(failure.code, privacy: .public))")
+                if failure.isPermissionDenied {
+                    automation[browser] = OSStatus(AppleScriptRunner.permissionDeniedCode)
+                }
                 continue
             }
             let tabs = YouTubeMusicScripts.parseScan(output, browser: browser)
@@ -299,16 +302,61 @@ final class YouTubeMusicAdapter: MediaSource {
     /// `AppleScriptRunner`'s 2 s timeout, which dismissed the prompt before
     /// anyone could answer it, and every browser signal raised it again
     /// (seen on hardware 2026-11-04).
+    ///
+    /// **Never asks the system on the main actor.** It answers from
+    /// `automation`, the last status a background probe returned.
+    /// `AEDeterminePermissionToAutomateTarget` waits on a semaphore with no
+    /// timeout, even without prompting: called here at launch it never
+    /// returned, and the app hung with a black notch and could not be quit
+    /// (1.6.1, 2026-12-09). A browser with no known status is skipped this
+    /// pass; the probe re-syncs when it answers.
     private func mayAsk(_ browser: YouTubeMusicBrowser, evidence: YouTubeMusicBrowser?) -> Bool {
-        let status = Self.automationStatus(for: browser, askUserIfNeeded: false)
+        guard let status = automation[browser] else {
+            probe(browser, evidence: evidence)
+            return false
+        }
         switch Int(status) {
         case Int(noErr):
             return true
         case AppleScriptRunner.permissionDeniedCode:
+            // The user may grant it in System Settings; recheck off-main.
+            probe(browser, evidence: nil)
             return false
         default:
             if evidence == browser { requestConsent(for: browser) }
+            probe(browser, evidence: nil)
             return false
+        }
+    }
+
+    /// Last Automation status per browser, from a background probe.
+    private var automation: [YouTubeMusicBrowser: OSStatus] = [:]
+
+    /// Browsers with a probe in flight. One at most each: a probe that never
+    /// returns holds one background thread, and never piles up more.
+    private var probing: Set<YouTubeMusicBrowser> = []
+
+    /// Asks the system for the grant without prompting, off the main actor.
+    private func probe(_ browser: YouTubeMusicBrowser, evidence: YouTubeMusicBrowser?) {
+        guard !probing.contains(browser) else { return }
+        probing.insert(browser)
+        let bundleID = browser.bundleID
+        Task { @MainActor [weak self] in
+            let status = await Task.detached(priority: .utility) {
+                Self.automationStatus(bundleID: bundleID, askUserIfNeeded: false)
+            }.value
+            guard let self else { return }
+            self.probing.remove(browser)
+            let previous = self.automation[browser]
+            self.automation[browser] = status
+            guard previous != status else { return }
+            Self.logger.notice(
+                "Automation status for \(browser.displayName, privacy: .public): \(status, privacy: .public)")
+            if status == noErr {
+                self.sync(reason: "Automation confirmed", evidence: evidence)
+            } else if Int(status) != AppleScriptRunner.permissionDeniedCode, evidence == browser {
+                self.requestConsent(for: browser)
+            }
         }
     }
 
@@ -330,18 +378,15 @@ final class YouTubeMusicAdapter: MediaSource {
             }.value
             Self.logger.notice(
                 "Automation for \(browser.displayName, privacy: .public) answered \(status, privacy: .public)")
-            guard status == noErr, let self else { return }
+            guard let self else { return }
+            self.automation[browser] = status
+            guard status == noErr else { return }
             self.sync(reason: "Automation granted", evidence: browser)
         }
     }
 
-    private static func automationStatus(for browser: YouTubeMusicBrowser,
-                                         askUserIfNeeded: Bool) -> OSStatus {
-        automationStatus(bundleID: browser.bundleID, askUserIfNeeded: askUserIfNeeded)
-    }
-
-    /// Nonisolated so the prompting form can run on a detached task: it
-    /// blocks until the user answers.
+    /// Nonisolated so it runs on a detached task: it can block
+    /// indefinitely, until the user answers or the system replies.
     private nonisolated static func automationStatus(bundleID: String,
                                                      askUserIfNeeded: Bool) -> OSStatus {
         let target = NSAppleEventDescriptor(bundleIdentifier: bundleID)
