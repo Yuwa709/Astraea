@@ -56,6 +56,15 @@ nonisolated final class TapEngine {
     /// does not tear down and rebuild the whole path (carried from the
     /// plan). Cancelled by a resume; the fire re-checks before acting.
     private let graceDelay: TimeInterval
+    /// The grace for an owner routed to another device (V2). Long, because
+    /// a routed app's next sound must find its path already up: a fresh
+    /// cross-device path takes ~0.1 s to notice the sound and ~0.6 s more
+    /// before it mutes the app, so with the 3 s grace every short sound
+    /// after a pause (a chime, a notification, a dictation beep) played
+    /// on the default output instead (audit 2026-12-09). Costs one idle
+    /// aggregate for this long after the last sound, inside the per-app
+    /// budget; a burst of notifications reuses one path.
+    private let routedGraceDelay: TimeInterval
     /// How long a leg being replaced keeps rendering when its replacement
     /// renders somewhere other than the app's own device. Such a path
     /// delivers nothing for 614–667 ms after it starts or joins, and its tap
@@ -234,6 +243,7 @@ nonisolated final class TapEngine {
          queue: DispatchQueue? = DispatchQueue(label: "com.techie.Astraea.tapengine"),
          rampDelay: TimeInterval = 0.12,
          graceDelay: TimeInterval = 3.0,
+         routedGraceDelay: TimeInterval = 60.0,
          crossDeviceHandover: TimeInterval = 1.0,
          observeRetryDelay: TimeInterval = 0.05,
          observeTimeout: TimeInterval = 1.5,
@@ -245,6 +255,7 @@ nonisolated final class TapEngine {
         self.queue = queue
         self.rampDelay = rampDelay
         self.graceDelay = graceDelay
+        self.routedGraceDelay = routedGraceDelay
         self.crossDeviceHandover = crossDeviceHandover
         self.observeRetryDelay = observeRetryDelay
         self.observeTimeout = observeTimeout
@@ -282,16 +293,39 @@ nonisolated final class TapEngine {
                 Self.logger.notice("Woke; reconciling taps")
                 self?.onQueue { self?.reconcile() }
             }
+            // A routed leg idling out its long grace must not keep a device
+            // rendering silence while the display sleeps (zero energy when
+            // asleep and nothing plays): end every pending grace now. A leg
+            // whose app is still playing is settled and stays.
+            screensSleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: nil
+            ) { [weak self] _ in
+                self?.onQueue { self?.endPendingGraces() }
+            }
         }
     }
 
     /// Held so the observation is removable; AppDelegate owns the one
     /// engine for the process lifetime, but the token must not be dropped.
     private var wakeObserver: NSObjectProtocol?
+    private var screensSleepObserver: NSObjectProtocol?
 
     deinit {
         if let wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+        }
+        if let screensSleepObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(screensSleepObserver)
+        }
+    }
+
+    private func endPendingGraces() {
+        let keys = activeLegs.values.filter { $0.cancelGrace != nil }.map(\.key)
+        guard !keys.isEmpty else { return }
+        Self.logger.notice("Display slept; ending \(keys.count, privacy: .public) pending grace(s)")
+        for key in keys {
+            activeLegs[key]?.cancelGrace?()
+            graceExpired(key: key)
         }
     }
 
@@ -418,7 +452,9 @@ nonisolated final class TapEngine {
             // this, a second pause soon after would inherit the first
             // pause's nearly-expired timer. Only for a settled owner: one
             // between devices is in its grace on purpose.
-            let settledKeys = Set(desires.filter(Self.isSettled).map(\.key))
+            let settledKeys = Set(desires.filter { desire in
+                activeLegs[desire.key]?.cancelGrace != nil && isSettled(desire)
+            }.map(\.key))
             for (key, leg) in activeLegs where leg.cancelGrace != nil && settledKeys.contains(key) {
                 leg.cancelGrace?()
                 leg.cancelGrace = nil
@@ -426,6 +462,12 @@ nonisolated final class TapEngine {
             var states = plan.states
             for (key, state) in passFailures where states[key] == plan.states[key] {
                 states[key] = state
+            }
+            if !carriedGains.isEmpty {
+                // Only for an owner still playing: a paused one's carried
+                // level would otherwise seed an engage hours later.
+                let wanted = Set(desires.filter(\.isPlaying).map(\.key))
+                carriedGains = carriedGains.filter { wanted.contains($0.key) && activeLegs[$0.key] == nil }
             }
             watchFormats()
             publish(states)
@@ -456,8 +498,16 @@ nonisolated final class TapEngine {
             guard let leg = activeLegs[key], !leg.rampingOut else { return }
             if afterGrace {
                 guard leg.cancelGrace == nil else { return }
-                Self.logger.notice("Grace started for \(key, privacy: .public)")
-                leg.cancelGrace = schedule(graceDelay) { [weak self] in
+                let desire = desires.first { $0.key == key }
+                let routed = desire.map { routedTarget(of: $0) != nil } ?? false
+                let delay = routed ? routedGraceDelay : graceDelay
+                // Why the grace started, so a leak can be read from the log.
+                let cause = desire.map { $0.isPlaying
+                    ? "\($0.deviceUIDs.count) devices: \($0.deviceUIDs.joined(separator: ","))"
+                    : "stopped playing" } ?? "gone"
+                Self.logger.notice(
+                    "Grace started for \(key, privacy: .public) (\(cause, privacy: .public); \(Int(delay), privacy: .public) s\(routed ? ", routed" : "", privacy: .public))")
+                leg.cancelGrace = schedule(delay) { [weak self] in
                     self?.graceExpired(key: key)
                 }
             } else {
@@ -474,9 +524,16 @@ nonisolated final class TapEngine {
         }
     }
 
-    /// Playing on exactly one device: nothing transient about it.
-    private static func isSettled(_ desire: TapDesire) -> Bool {
-        desire.isPlaying && desire.deviceUIDs.count == 1
+    /// Playing on exactly one device, or routed to a connected one:
+    /// nothing transient about it. A routed owner on two devices is planned
+    /// to its choice, so it must not count as unsettled, or a grace left
+    /// from an earlier pause would expire and drop it mid-play.
+    private func isSettled(_ desire: TapDesire) -> Bool {
+        desire.isPlaying && (desire.deviceUIDs.count == 1 || routedTarget(of: desire) != nil)
+    }
+
+    private func routedTarget(of desire: TapDesire) -> String? {
+        TapReconciler.routedTarget(desire) { self.hal.device(forUID: $0) }
     }
 
     /// "off", "+6 dB", ... for the logs.
@@ -489,7 +546,7 @@ nonisolated final class TapEngine {
         leg.cancelGrace = nil
         // Re-check: a resume, or the owner settling back onto one device,
         // between scheduling and firing keeps the leg.
-        let settled = desires.first { $0.key == key }.map(Self.isSettled) ?? false
+        let settled = desires.first { $0.key == key }.map(isSettled) ?? false
         guard !settled else { return }
         Self.logger.notice("Grace expired for \(key, privacy: .public)")
         disengage(leg)
@@ -606,6 +663,7 @@ nonisolated final class TapEngine {
             }
             activeLegs[key] = leg
             failedEngages[key] = nil
+            carriedGains[key] = nil
             if crossfade {
                 Self.logger.notice("Rebuilt \(key, privacy: .public) on new pids \(pids.map(String.init).joined(separator: ","), privacy: .public) on \(deviceUID, privacy: .public) (slot \(slot, privacy: .public), crossfading from slot \(old?.slot ?? -1, privacy: .public))")
             } else {
@@ -657,6 +715,7 @@ nonisolated final class TapEngine {
         }
         activeLegs[key] = leg
         failedEngages[key] = nil
+        carriedGains[key] = nil
         failedDevices[deviceUID] = nil
         Self.logger.notice("Engaged \(key, privacy: .public) gain \(gain, privacy: .public) bass \(Self.describe(bass: bass), privacy: .public) on new aggregate for \(deviceUID, privacy: .public)")
     }
@@ -959,21 +1018,28 @@ nonisolated final class TapEngine {
     /// nowhere else (decision 3). An unmuted global tap: it changes nothing
     /// audible and is destroyed straight after.
     private func probe() {
+        // Only a refused start is a denial. A tap, aggregate or IOProc that
+        // could not be made is a transient HAL failure (a device mid-change,
+        // coreaudiod busy); calling it a denial turned taps off for the rest
+        // of the session after one bad moment (audit 2026-12-09). It leaves
+        // the permission undecided, and the next failed start probes again.
         guard let (tapID, tapUID) = hal.makeProbeTap() else {
-            permission = .denied
-            Self.logger.error("Probe tap creation failed; capture unavailable")
+            if permission != .granted { permission = .unknown }
+            Self.logger.error("Probe tap creation failed; permission left undecided")
             return
         }
         guard let aggID = hal.makeAggregate(outputDeviceUID: nil, tapUIDs: [tapUID]) else {
             hal.destroyTap(tapID)
-            permission = .denied
+            if permission != .granted { permission = .unknown }
+            Self.logger.error("Probe aggregate creation failed; permission left undecided")
             return
         }
         let render = TapRenderState(sampleRate: 48000)
         guard let procID = hal.installIOProc(onAggregate: aggID, render: render) else {
             hal.destroyAggregate(aggID)
             hal.destroyTap(tapID)
-            permission = .denied
+            if permission != .granted { permission = .unknown }
+            Self.logger.error("Probe IOProc creation failed; permission left undecided")
             return
         }
         Self.logger.notice("Capture probe starting (may block on the permission prompt)")
@@ -1052,8 +1118,11 @@ nonisolated final class TapEngine {
         replacedAggregates[uid] = old
         failedEngages = [:]
         failedDevices[uid] = nil
+        // Not cleared here: an engage the mapping-row guard defers to a
+        // later pass still needs its level, or it would open at full volume
+        // for a turned-down app (audit 2026-12-09). Each entry goes when
+        // its leg is built, or when its owner leaves (see `reconcile`).
         reconcile()
-        carriedGains = [:]
         guard let replacement = aggregates[uid] else {
             foldReplaced(old)
             return

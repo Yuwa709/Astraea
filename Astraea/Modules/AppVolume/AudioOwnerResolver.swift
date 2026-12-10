@@ -106,6 +106,11 @@ enum AudioOwnerResolver {
     /// responsible-process API would name Safari, and is private.
     ///
     /// 1. Astraea itself: hidden. Its own re-render will be an audio process.
+    ///    Any process of Astraea's bundle, not only this one: a second copy
+    ///    (a debug build beside the installed app, a release smoke launch)
+    ///    runs its own re-render and visualiser, and listed as an app it
+    ///    would invite a volume or route that two copies then apply to each
+    ///    other's output (audit 2026-12-09).
     /// 2. The app itself: its own bundle is the outermost app.
     /// 3. WebKit: every `com.apple.WebKit.*` process is one "Web content" row.
     ///    Nothing public ties the GPU process to Safari rather than Mail.
@@ -119,9 +124,14 @@ enum AudioOwnerResolver {
     /// Steps 2, 4 and 5 hide an Apple platform app that is not a Dock app —
     /// Control Center, PowerChime, the Dock — as a system agent: system UI,
     /// not something to turn down.
-    nonisolated static func resolve(_ facts: ProcessFacts, selfPID: pid_t) -> AudioOwnerResult {
+    nonisolated static func resolve(_ facts: ProcessFacts, selfPID: pid_t,
+                                    selfBundleID: String? = nil) -> AudioOwnerResult {
         let executableName = (facts.executablePath as NSString).lastPathComponent
         if facts.pid == selfPID {
+            return .hidden(.selfProcess, name: executableName)
+        }
+        if let selfBundleID,
+           [facts.bundleID, facts.containerBundleID, facts.ownApp?.bundleID].contains(selfBundleID) {
             return .hidden(.selfProcess, name: executableName)
         }
         if let app = facts.ownApp {

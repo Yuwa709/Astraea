@@ -150,9 +150,10 @@ final class AppVolumeService {
             !NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).isEmpty
         }
         let selfPID = getpid()
+        let selfBundleID = Bundle.main.bundleIdentifier
         self.resolve = resolve ?? { snapshot in
             ProcessFactsGatherer.facts(pid: snapshot.pid, bundleID: snapshot.bundleID)
-                .map { AudioOwnerResolver.resolve($0, selfPID: selfPID) }
+                .map { AudioOwnerResolver.resolve($0, selfPID: selfPID, selfBundleID: selfBundleID) }
         }
     }
 
@@ -325,6 +326,12 @@ final class AppVolumeService {
     /// (decision 3: the prompt belongs to this moment, never to launch).
     func setTapsEnabled(_ on: Bool) {
         settingsStore?.update { $0.appVolume.tapsEnabled = on }
+        // The launch guard's other door: toggling taps on in a second copy
+        // would start a second engine on the same apps.
+        if on, let other = Self.otherAstraeaInstance() {
+            logger.notice("Another Astraea is running (\(other, privacy: .public)); taps stay off in this copy")
+            return
+        }
         tapEngine?.setTapsEnabled(on, probing: true)
         pushDesires()
     }
@@ -333,8 +340,30 @@ final class AppVolumeService {
     /// can never prompt (the TCC-reset residual excepted; recorded).
     func restoreTapsEnabledFromSettings() {
         guard tapsEnabled else { return }
+        // One copy of Astraea taps at a time. A second copy (a debug build
+        // beside the installed app, a release smoke launch) shares these
+        // settings and would tap the same apps again: muted twice, rendered
+        // twice, with the bass doubled (audit 2026-12-09). The copy that was
+        // running first keeps the engine.
+        if let other = Self.otherAstraeaInstance() {
+            logger.notice("Another Astraea is running (\(other, privacy: .public)); taps stay off in this copy")
+            return
+        }
         tapEngine?.setTapsEnabled(true, probing: false)
         pushDesires()
+    }
+
+    /// Why this copy must not tap, or nil: another running Astraea (by
+    /// pid), or the release script's smoke launch, which sets
+    /// `ASTRAEA_SMOKE_LAUNCH`: it only proves the bundle starts, and must
+    /// never touch anyone's audio.
+    private static func otherAstraeaInstance() -> String? {
+        if ProcessInfo.processInfo.environment["ASTRAEA_SMOKE_LAUNCH"] != nil { return "smoke launch" }
+        guard let bundleID = Bundle.main.bundleIdentifier else { return nil }
+        let me = getpid()
+        return NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+            .first { $0.processIdentifier != me && !$0.isTerminated }
+            .map { "pid \($0.processIdentifier)" }
     }
 
     func setTapPosition(_ position: Int, for key: String) {

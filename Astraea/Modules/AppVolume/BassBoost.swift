@@ -22,7 +22,11 @@ import Foundation
 nonisolated enum BassBoost {
 
     /// The saved levels. 0 is off and is stored as absence.
-    static let levels = 1...3
+    static let levels = minLevel...maxLevel
+    /// The bounds as plain integers, for the IO thread: `ClosedRange`'s
+    /// methods allocate in a Debug build (see `TapRenderState.render`).
+    nonisolated static let minLevel = 1
+    nonisolated static let maxLevel = 3
     /// The shelf's midpoint (half the gain, RBJ cookbook definition).
     static let shelfHz = 120.0
 

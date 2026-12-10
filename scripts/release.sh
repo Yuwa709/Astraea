@@ -164,7 +164,9 @@ fi
 smoke_launch() {
     local app="$1" label="$2" err pid
     err=$(mktemp)
-    "$app/Contents/MacOS/Astraea" >/dev/null 2>"$err" &
+    # ASTRAEA_SMOKE_LAUNCH keeps this copy's tap engine off: it shares the
+    # user's settings and would otherwise tap their apps a second time.
+    ASTRAEA_SMOKE_LAUNCH=1 "$app/Contents/MacOS/Astraea" >/dev/null 2>"$err" &
     pid=$!
     sleep 4
     if kill -0 "$pid" 2>/dev/null; then

@@ -12,6 +12,13 @@ import CoreAudio
 /// 0.19 s Release reference). vDSP is a library call and pays no such tax.
 /// Realtime-safe: no allocation, no locks, no ObjC — everything touched
 /// here was allocated in `init`.
+///
+/// **No `for … in` here, and no `Range`/`ClosedRange` methods.** In a Debug
+/// build (which is how the app runs) an unspecialized range or sequence
+/// iterator allocates: `sample` caught `0..<channels` and
+/// `BassBoost.levels.contains` calling malloc on the IO thread (audit
+/// 2026-12-09). Plain `while` loops over integers and integer comparisons
+/// compile to no runtime calls in either configuration.
 extension TapRenderState {
 
     nonisolated func render(inputs: UnsafeMutableAudioBufferListPointer,
@@ -29,7 +36,10 @@ extension TapRenderState {
         // Whether any leg can leave full scale this callback, which is the
         // only time the bus limiter runs (besides finishing a release).
         var anyAboveUnity = false
-        for (stream, buffer) in inputs.enumerated() where stream < bufferCount {
+        var stream = 0
+        while stream < bufferCount {
+            let buffer = inputs[stream]
+            defer { stream += 1 }
             guard let raw = buffer.mData else { continue }
             let samples = min(Int(buffer.mDataByteSize) / MemoryLayout<Float>.size, outSamples)
             guard samples > 0 else { continue }
@@ -275,10 +285,12 @@ extension TapRenderState {
                 next = min(allowed, recovered)
             }
             var step = (next - gain) / Float(length)
-            for channel in 0..<channels {
+            var channel = 0
+            while channel < channels {
                 var start = gain
                 vDSP_vrampmul(work + frame * channels + channel, channels, &start, &step,
                               buffer + frame * channels + channel, channels, vDSP_Length(length))
+                channel += 1
             }
             gain = next
             frame += length
@@ -294,15 +306,18 @@ extension TapRenderState {
                                     _ source: UnsafePointer<Float>,
                                     into destination: UnsafeMutablePointer<Float>,
                                     count: Int, channels: Int) {
-        guard BassBoost.levels.contains(level), let setup = setups[level] else {
+        guard level >= BassBoost.minLevel, level <= BassBoost.maxLevel,
+              let setup = setups[level] else {
             destination.update(from: source, count: count)
             return
         }
         let frames = vDSP_Length(count / channels)
-        for channel in 0..<channels {
+        var channel = 0
+        while channel < channels {
             vDSP_biquad(setup, history + channel * Self.delayPerChannel,
                         source + channel, channels,
                         destination + channel, channels, frames)
+            channel += 1
         }
     }
 
@@ -350,10 +365,12 @@ extension TapRenderState {
         let ramped = stepsAway > 0 ? min(frames, Int(stepsAway)) : 0
         if ramped > 0 {
             var increment = step
-            for c in 0..<channels {
+            var c = 0
+            while c < channels {
                 var start = gain + step
                 vDSP_vrampmuladd(input + c, channels, &start, &increment,
                                  output + c, channels, vDSP_Length(ramped))
+                c += 1
             }
         }
         if ramped < frames {

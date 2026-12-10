@@ -112,6 +112,26 @@ final class CoreAudioProcessSource: AudioProcessSource {
         publish()
     }
 
+    private var publishPending = false
+
+    /// One rescan for a burst. A single short sound fires a property
+    /// callback per watched address per process (the app, Astraea's own
+    /// aggregate, the system sound server, each starting and stopping),
+    /// and each used to re-read every process object on main: 6–8 full
+    /// scans per sound (audit 2026-12-09). Callbacks queued together now
+    /// share one scan on the next main-queue turn.
+    private func schedulePublish() {
+        guard !publishPending else { return }
+        publishPending = true
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.publishPending = false
+                self.publish()
+            }
+        }
+    }
+
     private func publish() {
         guard listListener != nil else { return }
         processes = Self.processObjects().map(Self.snapshot)
@@ -123,7 +143,7 @@ final class CoreAudioProcessSource: AudioProcessSource {
     /// process-list change; usually the process exited in between.
     private func addProcessListener(_ object: AudioObjectID) {
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            MainActor.assumeIsolated { self?.publish() }
+            MainActor.assumeIsolated { self?.schedulePublish() }
         }
         var added: [AudioObjectPropertyAddress] = []
         for (name, address) in Self.processAddresses {

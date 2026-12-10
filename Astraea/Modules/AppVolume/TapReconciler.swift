@@ -114,6 +114,18 @@ enum TapReconciler {
         return chosen
     }
 
+    /// The chosen output when the owner should be moved there: one is set,
+    /// it is connected, and the app is not already playing only on it.
+    /// nil means render on the owner's own device. A chosen device that is
+    /// unplugged falls back without being forgotten — the saved choice is
+    /// the caller's, and the next pass after it returns routes to it again.
+    nonisolated static func routedTarget(_ desire: TapDesire,
+                                         device: (String) -> TapHALDevice?) -> String? {
+        guard let chosen = desire.outputUID, device(chosen) != nil,
+              desire.deviceUIDs != [chosen] else { return nil }
+        return chosen
+    }
+
     nonisolated static func plan(desires: [TapDesire],
                                  legs: [TapLegFacts],
                                  tapsEnabled: Bool,
@@ -151,31 +163,42 @@ enum TapReconciler {
                 continue
             }
             guard desire.isPlaying else { drop(.notTapped, afterGrace: true); continue }
-            guard desire.deviceUIDs.count == 1, let own = desire.deviceUIDs.first else {
-                // No device, or two, while playing is usually an output
-                // switch in flight (AirPods connecting): a live leg rides it
-                // out on the grace path, still adjustable, and comes down
-                // only if the owner has not settled on one device when the
-                // grace expires. Dropping it at once played the app at full
-                // volume for the switch.
-                if let leg {
-                    keptKeys.insert(desire.key)
-                    let target = gain(atPosition: desire.position)
-                    if leg.gain != target { ops.append(.setGain(key: desire.key, gain: target)) }
-                    if leg.bass != bass { ops.append(.setBass(key: desire.key, level: bass)) }
-                    ops.append(.disengage(key: desire.key, afterGrace: true))
-                    states[desire.key] = .engaged
-                } else {
-                    states[desire.key] = .inert(reason: desire.deviceUIDs.isEmpty
-                        ? "no output device" : "on several outputs")
+            let uid: String
+            if let routed = routedTarget(desire, device: device) {
+                // Routed to a connected device: the tap mutes the app
+                // wherever it plays and renders to the choice, so its own
+                // device count does not matter. Requiring exactly one left
+                // Chrome or an Electron app with two process objects on two
+                // devices unrouted, playing on its own output (audit
+                // 2026-12-09).
+                uid = routed
+            } else {
+                guard desire.deviceUIDs.count == 1, let own = desire.deviceUIDs.first else {
+                    // No device, or two, while playing is usually an output
+                    // switch in flight (AirPods connecting): a live leg rides
+                    // it out on the grace path, still adjustable, and comes
+                    // down only if the owner has not settled on one device
+                    // when the grace expires. Dropping it at once played the
+                    // app at full volume for the switch.
+                    if let leg {
+                        keptKeys.insert(desire.key)
+                        let target = gain(atPosition: desire.position)
+                        if leg.gain != target { ops.append(.setGain(key: desire.key, gain: target)) }
+                        if leg.bass != bass { ops.append(.setBass(key: desire.key, level: bass)) }
+                        ops.append(.disengage(key: desire.key, afterGrace: true))
+                        states[desire.key] = .engaged
+                    } else {
+                        states[desire.key] = .inert(reason: desire.deviceUIDs.isEmpty
+                            ? "no output device" : "on several outputs")
+                    }
+                    continue
                 }
-                continue
+                uid = own
+                // At full volume with no boost, on its own device (no
+                // choice, or the chosen device is unplugged or is already
+                // where the app plays): nothing to do.
+                guard processes else { drop(.notTapped); continue }
             }
-            let uid = target(chosen: desire.outputUID, own: own, device: device)
-            // Routed to where the app already plays (chosen explicitly, or
-            // the chosen device is unplugged) at full volume with no boost:
-            // nothing to do.
-            guard processes || uid != own else { drop(.notTapped); continue }
             // The gates below are about the device the aggregate renders to,
             // which is the target: its layout is what the IOProc writes.
             guard let dev = device(uid) else { drop(.notTapped); continue }

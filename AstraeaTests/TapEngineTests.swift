@@ -74,8 +74,12 @@ final class FakeTapHAL: TapHAL {
         return (nextID, "uid-\(nextID)")
     }
 
+    /// The probe's tap cannot be made: a transient HAL failure.
+    var probeTapFails = false
+
     func makeProbeTap() -> (tap: AudioObjectID, uid: String)? {
         calls.append(.makeProbeTap)
+        if probeTapFails { return nil }
         nextID += 1
         return (nextID, "probe-\(nextID)")
     }
